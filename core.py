@@ -104,6 +104,13 @@ def estimated_speakers(rows, min_seconds=20.0, min_share=.03):
     floor = max(min_seconds, sum(totals.values()) * min_share)
     return sum(v >= floor for v in totals.values())
 
+def write_transcript(folder, rows):
+    temp = Path(folder) / 'transcript.tmp'
+    with temp.open('w', encoding='utf-8') as f:
+        for row in rows: f.write(json.dumps(row, ensure_ascii=False) + '\n')
+        f.flush(); os.fsync(f.fileno())
+    replace_file(temp, Path(folder) / 'transcript.jsonl')
+
 def append_jsonl(path, data):
     with Path(path).open('a', encoding='utf-8') as f:
         f.write(json.dumps(data, ensure_ascii=False) + '\n'); f.flush(); os.fsync(f.fileno())
@@ -128,6 +135,9 @@ def validate_minutes(data):
         if key == 'actions':
             if any(not isinstance(x,dict) for x in value): raise ValueError('실행 과제 형식 오류')
             result[key] = [{k: str(x.get(k) or '미정') for k in ('owner','due','task')} for x in value]
+            for action, original in zip(result[key], value):
+                if isinstance(original.get('evidence'), dict):
+                    action['evidence'] = original['evidence']
         else:
             if any(not isinstance(x,str) for x in value): raise ValueError(f'{key} 내용 형식 오류')
             result[key] = value
