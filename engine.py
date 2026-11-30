@@ -1,8 +1,8 @@
 """Offline transcription worker. Only bounded 12-second chunks enter RAM."""
 from pathlib import Path
 import os, sys, time, subprocess, gc, json, traceback
-from core import replace_file, atomic_json, read_json, append_jsonl, ROOT, recognition_glossary
-from speech_quality import word_rejection, speaker_for_word
+from core import atomic_json, read_json, write_transcript, ROOT, recognition_glossary
+from speech_quality import word_rejection, speaker_for_word, drop_echo
 
 ASR_REVISION='large-v3-int8-evidence-v2'
 
@@ -163,14 +163,12 @@ def rebuild_transcript(folder):
         r=read_json(p,{})
         results.extend(r.get('rows',[]))
     results.sort(key=lambda x:x['start'])
-    temp=folder/'transcript.tmp'
-    with temp.open('w',encoding='utf-8') as f:
-        for row in results:f.write(json.dumps(row,ensure_ascii=False)+'\n')
-        f.flush();os.fsync(f.fileno())
-    replace_file(temp,folder/'transcript.jsonl')
+    # Raw rows stay in results/; the transcript omits loudspeaker echo.
+    results=drop_echo(results)
+    write_transcript(folder,results)
     return results
 
-def run_transcription(folder):
+def run_transcription(folder, live=False):
     import psutil
     folder=Path(folder);meta=read_json(folder/'meeting.json');config=meta['config']
     (folder/'results').mkdir(exist_ok=True)
@@ -179,6 +177,12 @@ def run_transcription(folder):
         if psutil.virtual_memory().available<4*1024**3:
             raise RuntimeError('사용 가능한 RAM이 4GB 미만입니다. 다른 앱을 닫은 후 재처리하세요. 녹음은 보존됩니다.')
         engine=SpeechEngine(config,folder)
+        if live:
+            import threading
+            from live_minutes import prepare
+            drained=threading.Event()
+            writer=threading.Thread(target=prepare,args=(folder,config,drained),daemon=True)
+            writer.start()
         checkpoints=[(p,read_json(p,{})) for p in (folder/'results').glob('*.json')]
         previous=None
         if checkpoints:
@@ -216,6 +220,14 @@ def run_transcription(folder):
         gc.collect()
         from diarization import rediarize
         from core import transcript
+        if live:
+            from live_minutes import finish
+            drained.set()
+            event(folder,'summarizing','남은 발언을 정리하고 회의록을 작성하는 중')
+            writer.join(timeout=1800)
+            finish(folder)
+            event(folder,'complete','회의록과 전체 전사를 저장했습니다.')
+            return 0
         if transcript(folder):rediarize(folder,config)
         event(folder,'transcribed','전사 완료 · 음성 모델 해제 중')
         return 0

@@ -17,6 +17,11 @@ JSON 객체만 출력하세요. 정확한 키와 형식:
 follow_up은 반드시 문자열 배열입니다. 근거 객체는 별도 최상위 schedule_evidence 배열에 넣으세요.
 내용이 없는 항목은 []로 표시하세요. 실행 과제와 schedule_evidence를 제외한 목록 원소는 문자열입니다.'''
 SYSTEM += POLICY
+SYSTEM += """주요 논의는 같은 의사결정에 관련된 현황, 대안, 판단 이유, 남은 조건을 연결한다.
+안건이 바뀌면 문단을 나눈다. 원문 시각 또는 행 번호를 논의 끝에 붙인다.
+질문에 나온 금액, 가정한 수치, 확정 금액을 구분한다. 뜻이 불명확한 제품명이나 숫자는 생략한다.
+부분 요약 통합 시 서로 다른 안건을 한 문단에 합치지 말고 반론, 조건, 근거를 유지한다."""
+
 
 class LengthLimitError(RuntimeError):
     """The model hit max_tokens; the batch can be retried in smaller pieces."""
@@ -95,13 +100,13 @@ class LocalLLM:
         if self.log:self.log.close()
     def tokens(self,text):
         return len(self.request('/tokenize',dict(content=text),timeout=30)['tokens'])
-    def summarize(self,text):
+    def summarize(self,text,max_tokens=4000):
         if self.tokens(SYSTEM+text)>11000:raise RuntimeError('요약 입력 길이가 안전한 문맥 크기를 초과했습니다.')
         format_feedback=''
         for attempt in range(2):
             result=self.request('/v1/chat/completions',dict(model='local-minutes',messages=[
                 dict(role='system',content=SYSTEM+format_feedback),dict(role='user',content=text)],
-                temperature=0.1,max_tokens=4000,response_format={'type':'json_object'},
+                temperature=0.1,max_tokens=max_tokens,response_format={'type':'json_object'},
                 chat_template_kwargs={'enable_thinking':False}),timeout=900)
             choice=result['choices'][0]
             if choice.get('finish_reason')=='length':raise LengthLimitError('회의록 응답이 길이 제한에 도달했습니다. 원음과 전사를 보존했습니다.')
@@ -165,7 +170,13 @@ class LocalLLM:
         for key in ('suggestions','decisions','unresolved'):
             if not isinstance(revised.get(key),list) or any(not isinstance(x,str) for x in revised[key]):
                 raise ValueError('회의록 분류 검수 형식 오류')
-        for key in ('suggestions','decisions','unresolved'):minutes[key]=revised[key]
+        keys=('suggestions','decisions','unresolved')
+        items=[x for key in keys for x in revised[key]]
+        # A 9B reviewer sometimes appends every list into one (2026-11-30: 6 suggestions -> 55).
+        # A reclassification never grows the lists or files one item twice.
+        if len(set(items))<len(items) or len(items)>sum(len(minutes.get(key,[])) for key in keys):
+            raise ValueError('회의록 분류 검수 결과가 원래 항목보다 늘어나 적용하지 않았습니다.')
+        for key in keys:minutes[key]=revised[key]
 
     def correct(self,text,grammar=False):
         from transcript_correction import SYSTEM, GRAMMAR_SYSTEM
@@ -230,7 +241,8 @@ def run_summary(folder):
                 batches=pack_texts([json.dumps(r,ensure_ascii=False) for r in results])
                 level+=1
                 if level>8:raise RuntimeError('긴 회의록 통합이 완료되지 않았습니다. 부분 요약과 원음을 보존했습니다.')
-            llm.review_classification(result)
+            try:llm.review_classification(result)
+            except ValueError as error:(folder/'summary_review.log').write_text(str(error),encoding='utf-8')
             llm.verify_schedules(result,rows)
         result,audit=apply_policy(result,rows,review)
         atomic_json(folder/'minutes_policy_audit.json',audit)

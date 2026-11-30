@@ -5,6 +5,8 @@ import subprocess, sys, shutil, json
 ROOT=Path(__file__).resolve().parent
 
 def main():
+    for source in ROOT.glob('*.py'):
+        compile(source.read_bytes(),str(source),'exec')
     args=[sys.executable,'-m','PyInstaller','--noconfirm','--clean','--windowed',
           '--name','LocalMeeting','--onedir','--distpath',str(ROOT/'dist'),'--workpath',str(ROOT/'build'),
           '--specpath',str(ROOT/'build'),'--paths',str(ROOT),

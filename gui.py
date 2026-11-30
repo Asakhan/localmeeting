@@ -145,7 +145,7 @@ class Window(QMainWindow):
         if index==2:
             self.settings_page.setEnabled(self.active is None)
             missing=self.missing_models(self.config)
-            self.model_status.setText('오프라인 모델 준비 완료 · 녹음 중에는 회의록 모델을 실행하지 않습니다.' if not missing else '누락된 모델: '+', '.join(missing))
+            self.model_status.setText('오프라인 모델 준비 완료 · 녹음 중에 회의록을 함께 작성합니다.' if not missing else '누락된 모델: '+', '.join(missing))
 
     def missing_models(self,config):
         root=Path(config['model_root']);names=['large-v3/model.bin','large-v3/tokenizer.json','speaker-eres2net.onnx','segmentation-fp32.onnx','kogrammar/model.bin','llm/Qwen3.5-9B-Q4_K_M.gguf']
@@ -189,7 +189,7 @@ class Window(QMainWindow):
             self.capture.start();self.started_monotonic=self.capture.started
             self.start_button.setEnabled(False);self.stop_button.setEnabled(True);self.last_live=None;self.live.clear()
             self.worker_restarts=0
-            self.launch_worker('transcribe');self.record_status.setText('녹음 중 · 음성 모델 준비 중');self.stop_thread=None
+            self.launch_worker('live');self.record_status.setText('녹음 중 · 음성 모델 준비 중');self.stop_thread=None
         except Exception as e:
             if self.capture:
                 try:self.capture.stop()
@@ -228,17 +228,17 @@ class Window(QMainWindow):
                     self.last_live=mt;rows=transcript(self.active);self.render_transcript(rows[-200:])
                     final=status.get('kind') in ('transcribed','correcting','summarizing','complete')
                     self.speaker_count.setText(f"감지된 화자 {estimated_speakers(rows)}명 "+('(전체 재검토)' if final else '(실시간 추정 · 종료 후 재검토)'))
-            if self.worker and self.worker.poll() is not None:
+            if self.worker and self.worker.poll() is not None and not self.stop_thread:
                 code=self.worker.returncode;stage=self.stage;self.worker=None;self.worker_log.close()
                 for job in self.jobs:job.close()
                 self.jobs=[]
                 if code!=0:
-                    if self.capture and stage=='transcribe' and self.worker_restarts<3:
+                    if self.capture and stage in ('transcribe','live') and self.worker_restarts<3:
                         # Completed chunks are checkpointed in results/, so a new worker resumes
                         # where the failed one stopped instead of leaving the rest untranscribed.
                         self.worker_restarts+=1
                         try:
-                            self.launch_worker('transcribe')
+                            self.launch_worker(stage)
                             self.statusBar().showMessage(f"음성 분석을 다시 시작했습니다 ({self.worker_restarts}/3): {status.get('message','')}")
                             return
                         except Exception as e:status={'message':str(e)}
@@ -250,7 +250,9 @@ class Window(QMainWindow):
                 elif stage=='transcribe':
                     try:self.launch_worker('summarize')
                     except Exception as e:self.error(str(e));self.finish_active(False)
-                else:self.finish_active(True)
+                else:
+                    self.finish_active(True)
+                    if stage=='live':self.close()
 
     def finish_active(self,success):
         if self.worker and self.worker.poll() is None:
@@ -265,7 +267,7 @@ class Window(QMainWindow):
             self.selected=self.active
         self.active=None;self.start_button.setEnabled(True);self.stop_button.setEnabled(False)
         self.record_status.setText('회의록과 전체 전사가 저장되었습니다.' if success else '처리가 완료되지 않았습니다. 회의록 보기에서 다시 처리하세요.')
-        self.navigate(1)
+        if not (success and self.stage=='live'):self.navigate(1)
 
     def render_transcript(self,rows):
         colors=['#167D70','#4E68A5','#9654A1','#BC752D']
@@ -364,12 +366,8 @@ class Window(QMainWindow):
             # Post-recording analysis can take long; never trap the user. Stopping
             # keeps the original audio, and 회의록 보기 → 다시 처리 resumes from checkpoints.
             answer=QMessageBox.question(self,'회의록 정리 중',
-                f"{self.record_status.text()}
-
-지금 닫으면 정리 작업을 중단합니다. 원음과 전사는 보존되며 "
-                "나중에 '회의록 보기 → 다시 처리'로 이어서 진행할 수 있습니다.
-
-작업을 중단하고 닫을까요?",
+                f"{self.record_status.text()}\n\n지금 닫으면 정리 작업을 중단합니다. 원음과 전사는 보존되며 "
+                "나중에 '회의록 보기 → 다시 처리'로 이어서 진행할 수 있습니다.\n\n작업을 중단하고 닫을까요?",
                 QMessageBox.Yes|QMessageBox.No,QMessageBox.No)
             if answer!=QMessageBox.Yes:event.ignore();return
             self.finish_active(False)
