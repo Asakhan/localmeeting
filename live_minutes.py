@@ -3,6 +3,7 @@ from pathlib import Path
 from datetime import datetime
 import json
 import re
+import threading
 import time
 import traceback
 from core import SECTIONS, atomic_json, display, empty_minutes, finalize_outputs, read_json, stamp, transcript, write_transcript
@@ -100,7 +101,29 @@ def log_error(folder):
         f.write(f'[{datetime.now():%H:%M:%S}]\n{traceback.format_exc()}\n')
 
 
-def prepare(folder, config, drained):
+class Abandoned(Exception):
+    pass
+
+
+class WriteGate:
+    """Once closed, the note writer may no longer touch meeting files or status."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def run(self, fn, *args):
+        with self._lock:
+            if self._closed:
+                raise Abandoned
+            return fn(*args)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+
+
+def prepare(folder, config, drained, gate):
     from summarize import LocalLLM, summarize_batch, collapse_repeats
     from engine import event
     folder = Path(folder)
@@ -126,7 +149,7 @@ def prepare(folder, config, drained):
                     time.sleep(1)
                     continue
                 if final:
-                    event(folder, 'summarizing', f'남은 발언 정리 중 · {stamp(ready[0][1]["start"])} 이후')
+                    gate.run(event, folder, 'summarizing', f'남은 발언 정리 중 · {stamp(ready[0][1]["start"])} 이후')
                 source = '\n'.join(f"[R{i}] [{stamp(r['start'])}] {r['speaker']}: {collapse_repeats(r['text'])}"
                                    for i, r in ready)
                 try:
@@ -140,21 +163,23 @@ def prepare(folder, config, drained):
                     log_error(folder)
                     sections, failed = [], True
                 blocks.append(dict(start=ready[0][1]['start'], until=until, failed=failed, sections=sections))
-                atomic_json(path, blocks)
-            mapping = settle_speakers(folder, int(config.get('speaker_count') or 0))
+                gate.run(atomic_json, path, blocks)
+            mapping = gate.run(settle_speakers, folder, int(config.get('speaker_count') or 0))
             parts = [dict({k: v for k, v in part.items() if k not in CODE_KEYS},
                           구간=f"{stamp(block['start'])}~{stamp(block['until'])}")
                      for block in blocks for part in display(block['sections'], mapping)]
             if not parts:
                 return
-            event(folder, 'summarizing', '회의록 최종 작성 중')
+            gate.run(event, folder, 'summarizing', '회의록 최종 작성 중')
             minutes = combine(llm, parts, FINAL, reply=6500)
-            event(folder, 'summarizing', '결정·제안 분류 검수 중')
+            gate.run(event, folder, 'summarizing', '결정·제안 분류 검수 중')
             try:
                 llm.review_classification(minutes)
             except (RuntimeError, ValueError, OSError):
                 log_error(folder)
-            atomic_json(folder / 'live_final.json', dict(until=blocks[-1]['until'], minutes=minutes))
+            gate.run(atomic_json, folder / 'live_final.json', dict(until=blocks[-1]['until'], minutes=minutes))
+    except Abandoned:
+        pass
     except Exception:
         log_error(folder)
 
