@@ -2,7 +2,9 @@ import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from core import atomic_json, append_jsonl, read_json, transcript
-from live_minutes import finish
+import threading
+from unittest import mock
+from live_minutes import WriteGate, finish, prepare
 
 
 def meeting(folder, rows, blocks, final=None):
@@ -62,3 +64,28 @@ class LiveMinutesTest(unittest.TestCase):
         actions = validate_minutes(dict(title='회의', actions=candidates))['actions']
         self.assertEqual(supported_actions(actions, source),
                          [dict(task, task='“제가 보내 드릴게요” [00:00:00]')])
+
+    def test_writer_past_the_limit_cannot_write_after_gate_closes(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            meeting(folder, [dict(start=0, end=5, speaker='참석자1', source='mic', text='안건을 정리합시다.')], [])
+            gate, drained = WriteGate(), threading.Event()
+            drained.set()
+
+            class LLM:
+                def __enter__(self): return self
+                def __exit__(self, *exc): return False
+                def verify_schedules(self, section, rows): pass
+
+            def late_summary(llm, note, source):
+                gate.close()  # engine gave up waiting while the model was still answering
+                atomic_json(folder/'worker_status.json', dict(kind='complete'))
+                return [dict(title='늦은 구간', discussion=['내용'], actions=[])]
+
+            with mock.patch('summarize.LocalLLM', lambda *a: LLM()), mock.patch('summarize.summarize_batch', late_summary):
+                prepare(folder, {}, drained, gate)
+            self.assertEqual(read_json(folder/'live_sections.json'), [])
+            self.assertEqual(read_json(folder/'worker_status.json')['kind'], 'complete')
+            log = folder/'live_summary_error.log'
+            self.assertFalse(log.exists(), log.read_text(encoding='utf-8') if log.exists() else '')
+

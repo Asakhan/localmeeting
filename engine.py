@@ -179,9 +179,9 @@ def run_transcription(folder, live=False):
         engine=SpeechEngine(config,folder)
         if live:
             import threading
-            from live_minutes import prepare
-            drained=threading.Event()
-            writer=threading.Thread(target=prepare,args=(folder,config,drained),daemon=True)
+            from live_minutes import prepare, WriteGate
+            drained=threading.Event();gate=WriteGate()
+            writer=threading.Thread(target=prepare,args=(folder,config,drained,gate),daemon=True)
             writer.start()
         checkpoints=[(p,read_json(p,{})) for p in (folder/'results').glob('*.json')]
         previous=None
@@ -225,6 +225,8 @@ def run_transcription(folder, live=False):
             drained.set()
             event(folder,'summarizing','남은 발언을 정리하고 회의록을 작성하는 중')
             writer.join(timeout=1800)
+            # A writer still running after the limit must not write alongside finish().
+            gate.close()
             finish(folder)
             event(folder,'complete','회의록과 전체 전사를 저장했습니다.')
             return 0
